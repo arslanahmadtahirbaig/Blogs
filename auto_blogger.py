@@ -1,8 +1,10 @@
 import os
 import csv
 import json
+import random
 from html import escape
 
+import feedparser
 import requests
 from google import genai
 from google.oauth2.credentials import Credentials
@@ -11,6 +13,7 @@ from googleapiclient.discovery import build
 TOPICS_FILE = "topics.txt"        # one article idea per line
 DONE_FILE = "posted_topics.txt"
 OUTPUT_CSV = "new_posts.csv"
+TREND_FEED = "https://www.boredpanda.com/feed/"  # headlines only, as a sign of what is popular
 
 
 def read_lines(path):
@@ -20,17 +23,7 @@ def read_lines(path):
         return [line.strip() for line in f if line.strip()]
 
 
-def write_article(topic):
-    prompt = f"""You are a senior magazine editor. Write an original article about: {topic}
-Do not invent quotes, statistics or news events.
-Return JSON with these keys:
-"title": headline under 80 characters
-"intro": 2-3 sentence hook
-"hero_query": 2-4 word stock photo search for the cover image
-"sections": 6 items, each with "heading", "text" (60-90 words) and
-  "image_query" (2-4 concrete words describing a photo that shows that section)
-"conclusion": 2 sentences
-Plain text only, no HTML or markdown."""
+def ask_gemini(prompt):
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
@@ -38,6 +31,35 @@ Plain text only, no HTML or markdown."""
         config={"response_mime_type": "application/json"},
     )
     return json.loads(response.text)
+
+
+def find_trend_topic(done):
+    feed = feedparser.parse(TREND_FEED, agent="Mozilla/5.0")
+    headlines = [entry.title for entry in feed.entries[:30]]
+    if not headlines:
+        raise RuntimeError("Could not read the trend feed.")
+    recent = sorted(done) if len(done) < 300 else list(done)[-300:]
+    return ask_gemini(f"""These headlines show what readers enjoy right now:
+{json.dumps(headlines)}
+Suggest ONE new, evergreen article topic in a popular theme from them.
+Do not reuse or reword any headline. No real people, news, tragedies or adult themes.
+It must be easy to illustrate with stock photos.
+It must differ clearly from these past topics: {json.dumps(recent)}
+Return JSON: {{"topic": "..."}}""")["topic"].strip()
+
+
+def write_article(topic):
+    count = random.randint(8, 14)
+    return ask_gemini(f"""You are a senior magazine editor. Write an original, detailed article about: {topic}
+Do not invent quotes, statistics or news events.
+Return JSON with these keys:
+"title": headline under 80 characters (if it mentions a number of items, use {count})
+"intro": 80-120 words
+"hero_query": 2-4 word stock photo search for the cover image
+"sections": exactly {count} items, each with "heading", "text" (120-180 words) and
+  "image_query" (2-4 concrete words describing a photo that shows that section)
+"conclusion": 60-90 words
+Plain text only, no HTML or markdown.""")
 
 
 def unsplash_get(url, **params):
@@ -107,8 +129,8 @@ def main():
     done = set(read_lines(DONE_FILE))
     topic = next((t for t in read_lines(TOPICS_FILE) if t not in done), None)
     if not topic:
-        print("No new topics. Add more lines to topics.txt.")
-        return
+        topic = find_trend_topic(done)
+    print(f"Topic: {topic}")
 
     article = write_article(topic)
     html, cover = build_html(article)
