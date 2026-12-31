@@ -1,7 +1,6 @@
 import os
 import csv
 import json
-import time
 from html import escape
 
 import requests
@@ -41,29 +40,38 @@ Plain text only, no HTML or markdown."""
     return json.loads(response.text)
 
 
-def find_photo(query, used):
+def unsplash_get(url, **params):
     resp = requests.get(
-        "https://api.pexels.com/v1/search",
-        headers={"Authorization": os.environ["PEXELS_API_KEY"]},
-        params={"query": query, "orientation": "landscape", "per_page": 10},
+        url,
+        headers={"Authorization": "Client-ID " + os.environ["UNSPLASH_ACCESS_KEY"]},
+        params=params,
         timeout=20,
     )
     resp.raise_for_status()
-    time.sleep(0.5)
-    for photo in resp.json().get("photos", []):
+    return resp.json()
+
+
+def find_photo(query, used):
+    data = unsplash_get("https://api.unsplash.com/search/photos",
+                        query=query, orientation="landscape", per_page=10)
+    for photo in data.get("results", []):
         if photo["id"] not in used:
             used.add(photo["id"])
+            # Unsplash requires this call whenever a photo is used
+            unsplash_get(photo["links"]["download_location"])
             return photo
     return None
 
 
 def figure(photo, alt):
+    ref = "?utm_source=auto_blogger&utm_medium=referral"
     return (
         '<figure style="margin:0 0 20px;">'
-        f'<img src="{escape(photo["src"]["large2x"])}" alt="{escape(alt)}" '
+        f'<img src="{escape(photo["urls"]["regular"])}" alt="{escape(alt)}" '
         'style="width:100%;height:auto;aspect-ratio:3/2;object-fit:cover;border-radius:10px;"/>'
         '<figcaption style="font-size:12px;opacity:.6;margin-top:6px;">'
-        f'Photo: <a href="{escape(photo["url"])}">{escape(photo["photographer"])} / Pexels</a>'
+        f'Photo: <a href="{escape(photo["user"]["links"]["html"] + ref)}">{escape(photo["user"]["name"])}</a>'
+        f' on <a href="https://unsplash.com/{ref}">Unsplash</a>'
         '</figcaption></figure>'
     )
 
@@ -92,7 +100,7 @@ def build_html(article):
 
     out.append('<hr style="margin:44px 0 24px;opacity:.3;"/>')
     out.append(f'<p>{escape(article["conclusion"])}</p></div>')
-    return "\n".join(out), hero["src"]["large2x"]
+    return "\n".join(out), hero["urls"]["regular"]
 
 
 def main():
