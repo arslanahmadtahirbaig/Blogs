@@ -2,8 +2,10 @@ name: Auto Blogger Publisher
 
 on:
   schedule:
-    - cron: "0 5 * * *"  # Daily, 10:00 AM Pakistan time
+    - cron: "17 * * * *"  # Every hour
   workflow_dispatch:     # Manual test button
+
+concurrency: auto-blog
 
 permissions:
   contents: write
