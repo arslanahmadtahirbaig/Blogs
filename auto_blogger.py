@@ -1,75 +1,38 @@
 import os
 import csv
 import json
+import time
+from html import escape
+
 import requests
-import feedparser
-from bs4 import BeautifulSoup
 from google import genai
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
-# --- CONFIGURATION ---
-RSS_URL = "https://www.boredpanda.com/feed/"
-POSTED_FILE = "posted_urls.txt"
+TOPICS_FILE = "topics.txt"        # one article idea per line
+DONE_FILE = "posted_topics.txt"
 OUTPUT_CSV = "new_posts.csv"
-BLOG_ID = os.environ["BLOGGER_BLOG_ID"]
-GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 
-client = genai.Client(api_key=GEMINI_KEY)
 
-def load_posted():
-    if not os.path.exists(POSTED_FILE):
-        return set()
-    with open(POSTED_FILE, "r", encoding="utf-8") as f:
-        return set(line.strip() for line in f if line.strip())
+def read_lines(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        return [line.strip() for line in f if line.strip()]
 
-def save_posted(url):
-    with open(POSTED_FILE, "a", encoding="utf-8") as f:
-        f.write(url + "\n")
 
-def save_for_pinterest(title, new_url, image_url):
-    file_exists = os.path.exists(OUTPUT_CSV)
-    with open(OUTPUT_CSV, "a", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(["title", "link", "image_url"])
-        writer.writerow([title, new_url, image_url])
-
-def get_blogger_service():
-    # Loaded from GitHub Secret BLOGGER_TOKEN_JSON
-    token_info = json.loads(os.environ["BLOGGER_TOKEN_JSON"])
-    creds = Credentials.from_authorized_user_info(token_info)
-    return build("blogger", "v3", credentials=creds)
-
-def scrape_article(url):
-    headers = {"User-Agent": "Mozilla/5.0"}
-    resp = requests.get(url, headers=headers, timeout=20)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
-
-    paragraphs = [p.get_text(" ", strip=True) for p in soup.select("article p") if len(p.get_text(strip=True)) > 40]
-    text_sample = "\n".join(paragraphs[:8])  # Keep it concise for fast rewriting
-
-    images = []
-    for img in soup.select("article img"):
-        src = img.get("data-src") or img.get("src")
-        if src and src.startswith("http") and "avatar" not in src and "logo" not in src:
-            if src not in images:
-                images.append(src)
-    return text_sample, images[:6]  # Grab up to 6 main images
-
-def rewrite_with_gemini(original_title, original_text):
-    prompt = f"""
-You are a viral entertainment blog editor. Rewrite the following article title and body so it is engaging, completely original, and fun to read.
-
-Original Title: {original_title}
-Original Content:
-{original_text}
-
-Return strictly valid JSON with two keys:
-- "title": A catchy new headline (under 80 characters)
-- "body": The rewritten article in clean HTML paragraphs (<p>...</p>), around 200-350 words.
-"""
+def write_article(topic):
+    prompt = f"""You are a senior magazine editor. Write an original article about: {topic}
+Do not invent quotes, statistics or news events.
+Return JSON with these keys:
+"title": headline under 80 characters
+"intro": 2-3 sentence hook
+"hero_query": 2-4 word stock photo search for the cover image
+"sections": 6 items, each with "heading", "text" (60-90 words) and
+  "image_query" (2-4 concrete words describing a photo that shows that section)
+"conclusion": 2 sentences
+Plain text only, no HTML or markdown."""
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
         contents=prompt,
@@ -77,48 +40,89 @@ Return strictly valid JSON with two keys:
     )
     return json.loads(response.text)
 
+
+def find_photo(query, used):
+    resp = requests.get(
+        "https://api.pexels.com/v1/search",
+        headers={"Authorization": os.environ["PEXELS_API_KEY"]},
+        params={"query": query, "orientation": "landscape", "per_page": 10},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    time.sleep(0.5)
+    for photo in resp.json().get("photos", []):
+        if photo["id"] not in used:
+            used.add(photo["id"])
+            return photo
+    return None
+
+
+def figure(photo, alt):
+    return (
+        '<figure style="margin:0 0 20px;">'
+        f'<img src="{escape(photo["src"]["large2x"])}" alt="{escape(alt)}" '
+        'style="width:100%;height:auto;aspect-ratio:3/2;object-fit:cover;border-radius:10px;"/>'
+        '<figcaption style="font-size:12px;opacity:.6;margin-top:6px;">'
+        f'Photo: <a href="{escape(photo["url"])}">{escape(photo["photographer"])} / Pexels</a>'
+        '</figcaption></figure>'
+    )
+
+
+def build_html(article):
+    used = set()
+    hero = find_photo(article["hero_query"], used)
+    if not hero:
+        raise RuntimeError("No cover photo found, not publishing.")
+
+    # The cover goes first so Blogger can use it as the thumbnail
+    out = ['<div style="max-width:720px;margin:0 auto;font-size:18px;line-height:1.75;">',
+           figure(hero, article["title"]),
+           f'<p style="font-size:21px;line-height:1.6;">{escape(article["intro"])}</p>',
+           "<!--more-->"]
+
+    for number, section in enumerate(article["sections"], 1):
+        out.append(
+            '<h2 style="font-size:26px;line-height:1.3;margin:44px 0 16px;">'
+            f'{number}. {escape(section["heading"])}</h2>'
+        )
+        photo = find_photo(section["image_query"], used)
+        if photo:
+            out.append(figure(photo, section["heading"]))
+        out.append(f'<p>{escape(section["text"])}</p>')
+
+    out.append('<hr style="margin:44px 0 24px;opacity:.3;"/>')
+    out.append(f'<p>{escape(article["conclusion"])}</p></div>')
+    return "\n".join(out), hero["src"]["large2x"]
+
+
 def main():
-    posted = load_posted()
-    feed = feedparser.parse(RSS_URL)
-
-    target_entry = None
-    for entry in feed.entries:
-        if entry.link not in posted:
-            target_entry = entry
-            break
-
-    if not target_entry:
-        print("No new articles to post.")
+    done = set(read_lines(DONE_FILE))
+    topic = next((t for t in read_lines(TOPICS_FILE) if t not in done), None)
+    if not topic:
+        print("No new topics. Add more lines to topics.txt.")
         return
 
-    print(f"Processing: {target_entry.title}")
-    raw_text, images = scrape_article(target_entry.link)
-    if not images:
-        print("No images found, skipping.")
-        save_posted(target_entry.link)
-        return
+    article = write_article(topic)
+    html, cover = build_html(article)
 
-    rewritten = rewrite_with_gemini(target_entry.title, raw_text)
-    new_title = rewritten["title"]
-    html_body = rewritten["body"]
+    creds = Credentials.from_authorized_user_info(json.loads(os.environ["BLOGGER_TOKEN_JSON"]))
+    service = build("blogger", "v3", credentials=creds)
+    post = service.posts().insert(
+        blogId=os.environ["BLOGGER_BLOG_ID"],
+        body={"title": article["title"], "content": html},
+    ).execute()
+    print(f"Published: {post['url']}")
 
-    # Append images nicely below the intro
-    for img_url in images:
-        html_body += f'\n<p><img src="{img_url}" style="max-width:100%; height:auto; border-radius:6px;" /></p>'
+    with open(DONE_FILE, "a", encoding="utf-8") as f:
+        f.write(topic + "\n")
 
-    service = get_blogger_service()
-    post_body = {
-        "kind": "blogger#post",
-        "blog": {"id": BLOG_ID},
-        "title": new_title,
-        "content": html_body,
-    }
-    created_post = service.posts().insert(blogId=BLOG_ID, body=post_body).execute()
-    new_url = created_post.get("url")
-    print(f"Published: {new_url}")
+    new_file = not os.path.exists(OUTPUT_CSV)
+    with open(OUTPUT_CSV, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        if new_file:
+            writer.writerow(["title", "link", "image_url"])
+        writer.writerow([article["title"], post["url"], cover])
 
-    save_posted(target_entry.link)
-    save_for_pinterest(new_title, new_url, images[0])
 
 if __name__ == "__main__":
     main()
